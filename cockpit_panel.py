@@ -1,112 +1,229 @@
-import time
+import ctypes
+import json
+import os
 import threading
+import time
 import tkinter as tk
 from pynput import keyboard
 
-kb = keyboard.Controller()
-
-# Deine Tastenbelegung aus ETS2
-KEY_WARNBLINKER = "f"
-KEY_LICHT = "l"
-KEY_FERNLICHT = "k"
-
-KEY_FENSTER_L_HOCH = keyboard.Key.insert
-KEY_FENSTER_L_RUNTER = keyboard.Key.delete
-KEY_FENSTER_R_HOCH = keyboard.Key.home
-KEY_FENSTER_R_RUNTER = keyboard.Key.end
-
-KEY_FEDER_V_HOCH = keyboard.Key.up
-KEY_FEDER_V_RUNTER = keyboard.Key.down
-KEY_FEDER_H_HOCH = keyboard.Key.left
-KEY_FEDER_H_RUNTER = keyboard.Key.right
+# Windows DirectInput ScanCodes (damit ETS2 die Tasten garantiert erkennt)
+SendInput = ctypes.windll.user32.SendInput
+PUL = ctypes.POINTER(ctypes.c_ulong)
 
 
-def tap_key(key_obj, hold_seconds=0.08):
+class KeyBdInput(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", PUL),
+    ]
+
+
+class HardwareInput(ctypes.Structure):
+    _fields_ = [("uMsg", ctypes.c_ulong), ("wParamL", ctypes.c_short), ("wParamH", ctypes.c_ushort)]
+
+
+class MouseInput(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", PUL),
+    ]
+
+
+class Input_I(ctypes.Union):
+    _fields_ = [("ki", KeyBdInput), ("mi", MouseInput), ("hi", HardwareInput)]
+
+
+class Input(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("ii", Input_I)]
+
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+
+# ScanCodes deiner Tasten
+SCANCODES = {
+    "F": (0x21, False),       # Warnblinker
+    "L": (0x26, False),       # Licht
+    "K": (0x25, False),       # Fernlicht
+    "INSERT": (0x52, True),   # Fenster links hoch (Einfg)
+    "DELETE": (0x53, True),   # Fenster links runter (Entf)
+    "HOME": (0x47, True),     # Fenster rechts hoch (Pos1)
+    "END": (0x4F, True),      # Fenster rechts runter (Ende)
+    "UP": (0x48, True),       # Luftfederung vorne hoch
+    "DOWN": (0x50, True),     # Luftfederung vorne runter
+    "LEFT": (0x4B, True),     # Luftfederung hinten hoch
+    "RIGHT": (0x4D, True),    # Luftfederung hinten runter
+}
+
+
+def press_scancode(name, hold_seconds=0.10):
     def _run():
-        kb.press(key_obj)
+        code, extended = SCANCODES[name]
+        flags_down = KEYEVENTF_SCANCODE | (KEYEVENTF_EXTENDEDKEY if extended else 0)
+        flags_up = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if extended else 0)
+
+        extra = ctypes.c_ulong(0)
+        ii_ = Input_I()
+        ii_.ki = KeyBdInput(0, code, flags_down, 0, ctypes.pointer(extra))
+        x = Input(ctypes.c_ulong(1), ii_)
+        SendInput(1, ctypes.pointer(x), ctypes.sizeof(x))
+
         time.sleep(hold_seconds)
-        kb.release(key_obj)
+
+        ii_.ki = KeyBdInput(0, code, flags_up, 0, ctypes.pointer(extra))
+        x = Input(ctypes.c_ulong(1), ii_)
+        SendInput(1, ctypes.pointer(x), ctypes.sizeof(x))
+
     threading.Thread(target=_run, daemon=True).start()
 
 
-class CockpitOverlay:
+CONFIG_FILE = "ets2_cockpit_hotspots.json"
+
+DEFAULT_HOTSPOTS = [
+    {"id": "warn", "label": "⚠ Warnblinker", "key": "F", "hold": 0.10, "x": 960, "y": 540, "color": "#c0392b"},
+    {"id": "licht", "label": "💡 Licht", "key": "L", "hold": 0.10, "x": 760, "y": 560, "color": "#2980b9"},
+    {"id": "fern", "label": "🔦 Fernlicht", "key": "K", "hold": 0.10, "x": 760, "y": 605, "color": "#2471a3"},
+    {"id": "fl_up", "label": "🪟 L ▲", "key": "INSERT", "hold": 1.40, "x": 540, "y": 640, "color": "#27ae60"},
+    {"id": "fl_dn", "label": "🪟 L ▼", "key": "DELETE", "hold": 1.40, "x": 540, "y": 685, "color": "#1e8449"},
+    {"id": "fr_up", "label": "🪟 R ▲", "key": "HOME", "hold": 1.40, "x": 1350, "y": 640, "color": "#27ae60"},
+    {"id": "fr_dn", "label": "🪟 R ▼", "key": "END", "hold": 1.40, "x": 1350, "y": 685, "color": "#1e8449"},
+    {"id": "fv_up", "label": "🚛 Vorne ▲", "key": "UP", "hold": 1.00, "x": 1120, "y": 620, "color": "#d68910"},
+    {"id": "fv_dn", "label": "🚛 Vorne ▼", "key": "DOWN", "hold": 1.00, "x": 1120, "y": 665, "color": "#b9770e"},
+    {"id": "fh_up", "label": "🚛 Hinten ▲", "key": "LEFT", "hold": 1.00, "x": 1225, "y": 620, "color": "#d68910"},
+    {"id": "fh_dn", "label": "🚛 Hinten ▼", "key": "RIGHT", "hold": 1.00, "x": 1225, "y": 665, "color": "#b9770e"},
+]
+
+
+class Cockpit3DOverlay:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("ETS2 Cockpit")
+        self.root.title("ETS2 3D Cockpit Maus-Overlay")
+        self.root.attributes("-fullscreen", True)
         self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.90)
-        self.root.configure(bg="#181a1f")
+        self.root.attributes("-alpha", 0.78)
 
-        self.root.geometry("+1150+60")
+        # Transparente Hintergrundfarbe (klickt durch, wo kein Button liegt)
+        self.trans_color = "#010101"
+        self.root.configure(bg=self.trans_color)
+        self.root.wm_attributes("-transparentcolor", self.trans_color)
 
-        self.visible = True
+        self.hotspots = self._load_positions()
+        self.active = False
+        self.drag_data = {"widget": None, "item": None, "x": 0, "y": 0}
+
         self._build_ui()
         self._start_hotkey_listener()
 
+        # Startet versteckt, bis du ALT oder F9 drückst
+        self.root.withdraw()
+
+    def _load_positions(self):
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                by_id = {item["id"]: item for item in saved}
+                for h in DEFAULT_HOTSPOTS:
+                    if h["id"] in by_id:
+                        h["x"] = by_id[h["id"]]["x"]
+                        h["y"] = by_id[h["id"]]["y"]
+            except Exception:
+                pass
+        return DEFAULT_HOTSPOTS
+
+    def _save_positions(self):
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.hotspots, f, indent=2)
+        except Exception:
+            pass
+
     def _build_ui(self):
-        header = tk.Label(
+        banner = tk.Label(
             self.root,
-            text="ETS2 COCKPIT  [F9 = Ein/Aus]",
-            bg="#181a1f",
-            fg="#f5b041",
+            text="COCKPIT-MAUS AKTIV  |  Linksklick = Schalter drücken  |  Rechtsklick + Ziehen = Auf 3D-Knopf im LKW schieben  |  [ALT] oder [F9] = Schließen",
+            bg="#111111",
+            fg="#f1c40f",
             font=("Segoe UI", 10, "bold"),
+            padx=12,
             pady=6,
         )
-        header.pack(fill="x")
+        banner.place(relx=0.5, y=18, anchor="center")
 
-        tk.Label(
-            self.root, text="LICHT & BLINKER", bg="#181a1f", fg="#9aa0a6", font=("Segoe UI", 8, "bold")
-        ).pack(pady=(4, 2))
+        for item in self.hotspots:
+            btn = tk.Label(
+                self.root,
+                text=item["label"],
+                bg=item["color"],
+                fg="white",
+                font=("Segoe UI", 9, "bold"),
+                padx=8,
+                pady=4,
+                relief="raised",
+                bd=2,
+                cursor="hand2",
+            )
+            btn.place(x=item["x"], y=item["y"], anchor="center")
 
-        row1 = tk.Frame(self.root, bg="#181a1f")
-        row1.pack(padx=8, pady=2)
-        tk.Button(row1, text="Warnblinker (F)", width=14, command=lambda: tap_key(KEY_WARNBLINKER)).grid(row=0, column=0, padx=2, pady=2)
-        tk.Button(row1, text="Licht (L)", width=10, command=lambda: tap_key(KEY_LICHT)).grid(row=0, column=1, padx=2, pady=2)
-        tk.Button(row1, text="Fernlicht (K)", width=11, command=lambda: tap_key(KEY_FERNLICHT)).grid(row=0, column=2, padx=2, pady=2)
+            # Linksklick: Taste auslösen & Overlay wieder schließen, damit du weiterfahren kannst
+            btn.bind("<Button-1>", lambda e, it=item: self._trigger_and_return(it))
 
-        tk.Label(
-            self.root, text="SCHEIBEN", bg="#181a1f", fg="#9aa0a6", font=("Segoe UI", 8, "bold")
-        ).pack(pady=(8, 2))
+            # Rechtsklick halten & ziehen: Hotspot direkt auf den 3D-Schalter im Cockpit legen
+            btn.bind("<ButtonPress-3>", lambda e, w=btn, it=item: self._start_drag(e, w, it))
+            btn.bind("<B3-Motion>", self._on_drag)
+            btn.bind("<ButtonRelease-3>", self._stop_drag)
 
-        row2 = tk.Frame(self.root, bg="#181a1f")
-        row2.pack(padx=8, pady=2)
-        tk.Button(row2, text="Links Hoch", width=12, command=lambda: tap_key(KEY_FENSTER_L_HOCH, 1.3)).grid(row=0, column=0, padx=2, pady=2)
-        tk.Button(row2, text="Links Runter", width=12, command=lambda: tap_key(KEY_FENSTER_L_RUNTER, 1.3)).grid(row=0, column=1, padx=2, pady=2)
+    def _trigger_and_return(self, item):
+        self._hide_overlay()
+        # Kurz warten, bis ETS2 wieder den Fokus hat, dann Hardware-ScanCode senden
+        threading.Timer(0.08, lambda: press_scancode(item["key"], item["hold"])).start()
 
-        row3 = tk.Frame(self.root, bg="#181a1f")
-        row3.pack(padx=8, pady=2)
-        tk.Button(row3, text="Rechts Hoch", width=12, command=lambda: tap_key(KEY_FENSTER_R_HOCH, 1.3)).grid(row=0, column=0, padx=2, pady=2)
-        tk.Button(row3, text="Rechts Runter", width=12, command=lambda: tap_key(KEY_FENSTER_R_RUNTER, 1.3)).grid(row=0, column=1, padx=2, pady=2)
+    def _start_drag(self, event, widget, item):
+        self.drag_data["widget"] = widget
+        self.drag_data["item"] = item
+        self.drag_data["x"] = event.x
+        self.drag_data["y"] = event.y
 
-        tk.Label(
-            self.root, text="LUFTFEDERUNG (LKW HÖHE)", bg="#181a1f", fg="#9aa0a6", font=("Segoe UI", 8, "bold")
-        ).pack(pady=(8, 2))
+    def _on_drag(self, event):
+        w = self.drag_data["widget"]
+        it = self.drag_data["item"]
+        if not w:
+            return
+        new_x = w.winfo_x() + (event.x - self.drag_data["x"]) + (w.winfo_width() // 2)
+        new_y = w.winfo_y() + (event.y - self.drag_data["y"]) + (w.winfo_height() // 2)
+        w.place(x=new_x, y=new_y, anchor="center")
+        it["x"] = new_x
+        it["y"] = new_y
 
-        row4 = tk.Frame(self.root, bg="#181a1f")
-        row4.pack(padx=8, pady=2)
-        tk.Button(row4, text="Vorne Hoch ↑", width=12, command=lambda: tap_key(KEY_FEDER_V_HOCH, 0.9)).grid(row=0, column=0, padx=2, pady=2)
-        tk.Button(row4, text="Vorne Runter ↓", width=12, command=lambda: tap_key(KEY_FEDER_V_RUNTER, 0.9)).grid(row=0, column=1, padx=2, pady=2)
+    def _stop_drag(self, _event):
+        self.drag_data["widget"] = None
+        self._save_positions()
 
-        row5 = tk.Frame(self.root, bg="#181a1f")
-        row5.pack(padx=8, pady=(2, 8))
-        tk.Button(row5, text="Hinten Hoch ←", width=12, command=lambda: tap_key(KEY_FEDER_H_HOCH, 0.9)).grid(row=0, column=0, padx=2, pady=2)
-        tk.Button(row5, text="Hinten Runter →", width=12, command=lambda: tap_key(KEY_FEDER_H_RUNTER, 0.9)).grid(row=0, column=1, padx=2, pady=2)
+    def _show_overlay(self):
+        self.root.deiconify()
+        self.root.attributes("-topmost", True)
+        self.root.focus_force()
+        self.active = True
 
-    def _toggle_visibility(self):
-        def _ui_toggle():
-            if self.visible:
-                self.root.withdraw()
-                self.visible = False
-            else:
-                self.root.deiconify()
-                self.root.attributes("-topmost", True)
-                self.visible = True
-        self.root.after(0, _ui_toggle)
+    def _hide_overlay(self):
+        self.root.withdraw()
+        self.active = False
+
+    def toggle(self):
+        self.root.after(0, self._hide_overlay if self.active else self._show_overlay)
 
     def _start_hotkey_listener(self):
         def on_press(key):
-            if key == keyboard.Key.f9:
-                self._toggle_visibility()
+            if key in (keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.f9):
+                self.toggle()
 
         listener = keyboard.Listener(on_press=on_press)
         listener.daemon = True
@@ -117,4 +234,4 @@ class CockpitOverlay:
 
 
 if __name__ == "__main__":
-    CockpitOverlay().run()
+    Cockpit3DOverlay().run()
