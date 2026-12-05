@@ -1,0 +1,29 @@
+name: Build ETS2 Cockpit Overlay
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies and build EXE
+        run: |
+          pip install pyinstaller pynput
+          pyinstaller --onefile --windowed --name ETS2_Cockpit_Panel cockpit_panel.py
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETS2_Cockpit_Panel
+          path: dist/ETS2_Cockpit_Panel.exe
